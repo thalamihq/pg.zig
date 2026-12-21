@@ -243,6 +243,7 @@ const PlainStream = struct {
 
         if (is_unix == false) {
             try setKeepalive(stream.socket.handle, opts);
+            setNoDelay(stream.socket.handle);
         }
 
         return .{
@@ -287,6 +288,16 @@ const TCP = switch (builtin.os.tag) {
     },
     else => if (posix.TCP == void) struct {} else posix.TCP,
 };
+
+// The startup, TLS and auth exchanges are small writes that each wait for a
+// reply, so Nagle's algorithm holding them back for a delayed ACK stalls the
+// connect by tens of milliseconds. A query that TLS splits over several records
+// waits the same way. Best effort, like the keepalive options.
+fn setNoDelay(handle: posix.socket_t) void {
+    if (comptime !@hasDecl(TCP, "NODELAY")) return;
+    const on: c_int = 1;
+    setsockopt(handle, posix.IPPROTO.TCP, TCP.NODELAY, std.mem.asBytes(&on)) catch {};
+}
 
 fn setKeepalive(handle: posix.socket_t, opts: Conn.Opts) !void {
     if (opts.keepalive == false) {
