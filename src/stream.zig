@@ -39,27 +39,20 @@ const TLSStream = struct {
             ssl = openssl.SSL_new(ctx) orelse return error.SSLNewFailed;
             errdefer openssl.SSL_free(ssl);
 
-            if (opts.host) |host| {
-                if (isHostName(host)) {
-                    // don't send this for an ip address
-                    var owned = false;
-                    const h = opts._hostz orelse blk: {
-                        owned = true;
-                        break :blk try allocator.dupeSentinel(u8, host, 0);
-                    };
+            const host = opts.host orelse DEFAULT_HOST;
+            const hostz = opts._hostz orelse try allocator.dupeSentinel(u8, host, 0);
+            defer if (opts._hostz == null) allocator.free(hostz);
 
-                    defer if (owned) {
-                        allocator.free(h);
-                    };
-
-                    if (openssl.SSL_set_tlsext_host_name(ssl, h.ptr) != 1) {
-                        return error.SSLHostNameFailed;
-                    }
-                }
-                switch (opts.tls) {
-                    .verify_full => openssl.SSL_set_verify(ssl, openssl.SSL_VERIFY_PEER, null),
-                    else => {},
-                }
+            // an ip address isn't sent as the server name
+            if (isHostName(host) and openssl.SSL_set_tlsext_host_name(ssl, hostz.ptr) != 1) {
+                return error.SSLHostNameFailed;
+            }
+            switch (opts.tls) {
+                .verify_full => {
+                    try expectHost(ssl.?, hostz);
+                    openssl.SSL_set_verify(ssl, openssl.SSL_VERIFY_PEER, null);
+                },
+                else => {},
             }
 
             if (openssl.SSL_set_fd(ssl, if (@import("builtin").os.tag == .windows) @intCast(@intFromPtr(stream.socket.handle)) else stream.socket.handle) != 1) {
@@ -316,6 +309,21 @@ pub fn sendTerminate(stream: *Stream, io: Io) void {
     const prev = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(prev);
     stream.writeAll(&.{ 'X', 0, 0, 0, 4 }) catch {};
+}
+
+// Makes the handshake fail unless the certificate is for this host. Without it,
+// any certificate from a trusted CA is accepted, whoever it was issued to.
+fn expectHost(ssl: *openssl.SSL, host: [:0]const u8) !void {
+    // an empty name would turn the check off
+    if (host.len == 0) return error.SSLHostNameFailed;
+    if (isHostName(host)) {
+        openssl.SSL_set_hostflags(ssl, openssl.X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        if (openssl.SSL_set1_host(ssl, host.ptr) != 1) return error.SSLHostNameFailed;
+        return;
+    }
+    // an address is matched against the certificate's IP addresses, not its names
+    const param = openssl.SSL_get0_param(ssl);
+    if (openssl.X509_VERIFY_PARAM_set1_ip_asc(param, host.ptr) != 1) return error.SSLHostNameFailed;
 }
 
 fn isHostName(host: []const u8) bool {
