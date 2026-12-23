@@ -2520,7 +2520,7 @@ test "Conn: TLS required" {
 }
 
 test "Conn: TLS verify-full" {
-    try t.expectError(error.SSLCertificationVerificationError, Conn.open(t.io, t.allocator, .{ .tls = .{ .verify_full = null } }));
+    try t.expectError(error.SSLCertificateUntrusted, Conn.open(t.io, t.allocator, .{ .tls = .{ .verify_full = null } }));
 
     {
         var conn = try t.connect(.{ .host = "localhost", .tls = Conn.Opts.TLS{ .verify_full = "tests/root.crt" }, .username = "pgz_user_ssl", .password = "pgz_user_ssl_pw" });
@@ -2529,7 +2529,7 @@ test "Conn: TLS verify-full" {
 
     // trusted, but issued to localhost and to no address
     for ([_][]const u8{ "127.0.0.1", "wrong.localhost" }) |host| {
-        try t.expectError(error.SSLCertificationVerificationError, Conn.open(t.io, t.allocator, .{ .host = host, .tls = .{ .verify_full = "tests/root.crt" } }));
+        try t.expectError(error.SSLCertificateHostMismatch, Conn.open(t.io, t.allocator, .{ .host = host, .tls = .{ .verify_full = "tests/root.crt" } }));
     }
 }
 

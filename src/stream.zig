@@ -70,7 +70,7 @@ const TLSStream = struct {
                         if (comptime lib._stderr_tls) {
                             std.debug.print("ssl verification error: {s}\n", .{openssl.X509_verify_cert_error_string(verification_code)});
                         }
-                        return error.SSLCertificationVerificationError;
+                        return verificationError(verification_code);
                     }
                     return error.SSLConnectFailed;
                 }
@@ -324,6 +324,29 @@ fn expectHost(ssl: *openssl.SSL, host: [:0]const u8) !void {
     // an address is matched against the certificate's IP addresses, not its names
     const param = openssl.SSL_get0_param(ssl);
     if (openssl.X509_VERIFY_PARAM_set1_ip_asc(param, host.ptr) != 1) return error.SSLHostNameFailed;
+}
+
+// Names the common causes, so that a caller can tell a wrong host from a CA it
+// doesn't trust.
+fn verificationError(code: c_long) error{
+    SSLCertificateHostMismatch,
+    SSLCertificateUntrusted,
+    SSLCertificateExpired,
+    SSLCertificationVerificationError,
+} {
+    return switch (code) {
+        openssl.X509_V_ERR_HOSTNAME_MISMATCH,
+        openssl.X509_V_ERR_IP_ADDRESS_MISMATCH,
+        => error.SSLCertificateHostMismatch,
+        openssl.X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT,
+        openssl.X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY,
+        openssl.X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE,
+        openssl.X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT,
+        openssl.X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN,
+        => error.SSLCertificateUntrusted,
+        openssl.X509_V_ERR_CERT_HAS_EXPIRED => error.SSLCertificateExpired,
+        else => error.SSLCertificationVerificationError,
+    };
 }
 
 fn isHostName(host: []const u8) bool {
