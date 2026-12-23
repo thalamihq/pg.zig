@@ -67,6 +67,9 @@ const TLSStream = struct {
             {
                 const ret = openssl.SSL_connect(ssl);
                 if (ret != 1) {
+                    // First, because without a session the verify result is an
+                    // error too, and would hide a cancelation.
+                    if (t.err) |err| return err;
                     const verification_code = openssl.SSL_get_verify_result(ssl);
                     if (comptime lib._stderr_tls) {
                         lib.printSSLError();
@@ -77,7 +80,7 @@ const TLSStream = struct {
                         }
                         return verificationError(verification_code);
                     }
-                    return t.err orelse error.SSLConnectFailed;
+                    return error.SSLConnectFailed;
                 }
             }
         }
