@@ -37,6 +37,10 @@ pub const Listener = struct {
     _io: Io,
 
     pub fn open(io: Io, allocator: Allocator, opts: Conn.Opts) !Listener {
+        // A listener has no TLS. Refused before connecting, so that options that
+        // ask for it never send a login in the clear.
+        if (opts.tls != .off) return error.ListenerTLSNotSupported;
+
         var stream = try Stream.connect(io, allocator, opts, null);
         errdefer stream.close();
 
@@ -221,6 +225,13 @@ pub const Listener = struct {
 };
 
 const t = lib.testing;
+test "Listener: refuses TLS before it connects" {
+    // Nothing listens on this port: a connection attempt would fail differently.
+    const opts: Conn.Opts = .{ .host = "127.0.0.1", .port = 1, .tls = .require };
+    try t.expectError(error.ListenerTLSNotSupported, Listener.open(t.io, t.allocator, opts));
+    try t.expectError(error.ListenerTLSNotSupported, Listener.open(t.io, t.allocator, .{ .host = "127.0.0.1", .port = 1, .tls = .{ .verify_full = null } }));
+}
+
 test "Listener" {
     var l = try Listener.open(t.io, t.allocator, .{ .host = "127.0.0.1" });
     defer l.deinit();
