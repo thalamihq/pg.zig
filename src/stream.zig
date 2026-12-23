@@ -144,6 +144,11 @@ const PlainStream = struct {
                 break :blk addr.connect(io);
             }
             const port = opts.port orelse 5432;
+            if (std.mem.findScalar(u8, host, ':') != null) {
+                // an IPv6 address isn't a valid host name
+                const addr: Io.net.IpAddress = try .parseIp6(host, port);
+                break :blk addr.connect(io, .{ .mode = .stream });
+            }
             const hostname: Io.net.HostName = try .init(host);
             break :blk hostname.connect(io, port, .{ .mode = .stream });
         };
@@ -358,3 +363,15 @@ fn isHostName(host: []const u8) bool {
 }
 
 const windows = @import("windows.zig");
+
+test "Stream: connect to an IPv6 address" {
+    const t = lib.testing;
+    const loopback: Io.net.IpAddress = try .parseIp6("::1", 0);
+    var server = loopback.listen(t.io, .{}) catch return error.SkipZigTest;
+    defer server.deinit(t.io);
+
+    const stream = try PlainStream.connect(t.io, t.allocator, .{ .host = "::1", .port = server.socket.address.getPort() }, null);
+    stream.close();
+
+    try t.expectError(error.InvalidHostName, PlainStream.connect(t.io, t.allocator, .{ .host = "not a host" }, null));
+}
