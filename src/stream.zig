@@ -17,6 +17,7 @@ pub const Stream = if (lib.has_openssl) TLSStream else PlainStream;
 const TLSStream = struct {
     valid: bool,
     ssl: ?*openssl.SSL,
+    transport: ?*Transport,
     stream: Io.net.Stream,
     io: Io,
 
@@ -27,6 +28,7 @@ const TLSStream = struct {
         const stream = plain.stream;
 
         var ssl: ?*openssl.SSL = null;
+        var transport: ?*Transport = null;
         if (ctx_) |ctx| {
             // PostgreSQL TLS starts off as a plain connection which we upgrade
             try writeStream(stream, io, &.{ 0, 0, 0, 8, 4, 210, 22, 47 });
@@ -35,6 +37,11 @@ const TLSStream = struct {
             if (buf[0] != 'S') {
                 return error.SSLNotSupportedByServer;
             }
+
+            const t = try Transport.create(allocator, io, stream);
+            // runs after SSL_free, which still uses it
+            errdefer t.destroy();
+            transport = t;
 
             ssl = openssl.SSL_new(ctx) orelse return error.SSLNewFailed;
             errdefer openssl.SSL_free(ssl);
@@ -55,9 +62,7 @@ const TLSStream = struct {
                 else => {},
             }
 
-            if (openssl.SSL_set_fd(ssl, if (@import("builtin").os.tag == .windows) @intCast(@intFromPtr(stream.socket.handle)) else stream.socket.handle) != 1) {
-                return error.SSLSetFdFailed;
-            }
+            try t.attach(ssl.?);
 
             {
                 const ret = openssl.SSL_connect(ssl);
@@ -72,13 +77,14 @@ const TLSStream = struct {
                         }
                         return verificationError(verification_code);
                     }
-                    return error.SSLConnectFailed;
+                    return t.err orelse error.SSLConnectFailed;
                 }
             }
         }
 
         return .{
             .ssl = ssl,
+            .transport = transport,
             .valid = true,
             .stream = stream,
             .io = io,
@@ -88,10 +94,15 @@ const TLSStream = struct {
     pub fn close(self: *Stream) void {
         if (self.ssl) |ssl| {
             if (self.valid) {
+                // like sendTerminate, the goodbye must not take a cancelation
+                // that is meant for the caller
+                const prev = self.io.swapCancelProtection(.blocked);
+                defer _ = self.io.swapCancelProtection(prev);
                 _ = openssl.SSL_shutdown(ssl);
                 self.valid = false;
             }
             openssl.SSL_free(ssl);
+            self.transport.?.destroy();
         }
         self.stream.close(self.io);
     }
@@ -105,7 +116,7 @@ const TLSStream = struct {
             const result = openssl.SSL_write(ssl, data.ptr, @intCast(data.len));
             if (result <= 0) {
                 self.valid = false;
-                return error.SSLWriteFailed;
+                return self.transport.?.err orelse error.SSLWriteFailed;
             }
             return;
         }
@@ -118,12 +129,85 @@ const TLSStream = struct {
             const result = openssl.SSL_read_ex(ssl, buf.ptr, @intCast(buf.len), &read_len);
             if (result <= 0) {
                 self.valid = false;
-                return error.SSLReadFailed;
+                return self.transport.?.err orelse error.SSLReadFailed;
             }
             return read_len;
         }
 
         return readStream(self.stream, self.io, buf);
+    }
+};
+
+// Moves OpenSSL's bytes through Io, the way PlainStream does. If OpenSSL read the
+// socket itself, a cancelation couldn't end the wait, and any signal would.
+const Transport = struct {
+    io: Io,
+    stream: Io.net.Stream,
+    allocator: Allocator,
+    method: *openssl.BIO_METHOD,
+    // why the last read or write failed; OpenSSL only passes on that it did
+    err: ?Error = null,
+
+    const Error = Io.net.Stream.Reader.Error || Io.net.Stream.Writer.Error ||
+        error{ EndOfStream, ReadFailed, WriteFailed };
+
+    // On the heap because the BIO points to it, while a Stream is copied around.
+    fn create(allocator: Allocator, io: Io, stream: Io.net.Stream) !*Transport {
+        const self = try allocator.create(Transport);
+        errdefer allocator.destroy(self);
+        const method = openssl.BIO_meth_new(0, "pg.zig") orelse return error.SSLTransportFailed;
+        errdefer openssl.BIO_meth_free(method);
+        if (openssl.BIO_meth_set_read(method, onRead) != 1 or
+            openssl.BIO_meth_set_write(method, onWrite) != 1 or
+            openssl.BIO_meth_set_ctrl(method, onCtrl) != 1)
+        {
+            return error.SSLTransportFailed;
+        }
+        self.* = .{ .io = io, .stream = stream, .allocator = allocator, .method = method };
+        return self;
+    }
+
+    // The SSL using it must be freed first.
+    fn destroy(self: *Transport) void {
+        openssl.BIO_meth_free(self.method);
+        self.allocator.destroy(self);
+    }
+
+    fn attach(self: *Transport, ssl: *openssl.SSL) !void {
+        const bio = openssl.BIO_new(self.method) orelse return error.SSLTransportFailed;
+        openssl.BIO_set_data(bio, self);
+        openssl.BIO_set_init(bio, 1);
+        // the ssl owns the bio from here on
+        openssl.SSL_set_bio(ssl, bio, bio);
+    }
+
+    fn from(bio: ?*openssl.BIO) *Transport {
+        return @ptrCast(@alignCast(openssl.BIO_get_data(bio)));
+    }
+
+    fn onRead(bio: ?*openssl.BIO, buf: [*c]u8, len: c_int) callconv(.c) c_int {
+        if (len <= 0) return 0;
+        const self = from(bio);
+        const n = readStream(self.stream, self.io, buf[0..@intCast(len)]) catch |err| {
+            self.err = err;
+            return -1;
+        };
+        return @intCast(n);
+    }
+
+    fn onWrite(bio: ?*openssl.BIO, buf: [*c]const u8, len: c_int) callconv(.c) c_int {
+        if (len <= 0) return 0;
+        const self = from(bio);
+        writeStream(self.stream, self.io, buf[0..@intCast(len)]) catch |err| {
+            self.err = err;
+            return -1;
+        };
+        return len;
+    }
+
+    fn onCtrl(_: ?*openssl.BIO, cmd: c_int, _: c_long, _: ?*anyopaque) callconv(.c) c_long {
+        // writes aren't buffered, so there is never anything to flush
+        return @intFromBool(cmd == openssl.BIO_CTRL_FLUSH);
     }
 };
 
